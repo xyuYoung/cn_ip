@@ -2,84 +2,103 @@ name: Update China IP Rules
 
 on:
   schedule:
-    - cron: "0 18 * * *"
+    - cron: "0 18 * * *"   # UTC 18:00 = 北京时间次日 02:00
   workflow_dispatch:
 
 permissions:
   contents: write
 
+# 防止定时任务与手动任务同时运行导致 push / release 冲突
+concurrency:
+  group: update-china-ip
+  cancel-in-progress: false
+
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       # 1. 拉取仓库
       - name: Checkout
         uses: actions/checkout@v5
 
-      # 2. 下载中国 IPv4 / IPv6 CIDR
+      # 2. 下载中国 IPv4 / IPv6 CIDR(带重试、超时)
       - name: Download China IP lists
         run: |
-          set -e
+          set -euo pipefail
 
-          curl -fL \
-            https://gaoyifan.github.io/china-operator-ip/china.txt \
-            -o china.txt
+          for f in china china6; do
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+              --connect-timeout 20 --max-time 120 \
+              "https://gaoyifan.github.io/china-operator-ip/${f}.txt" \
+              -o "${f}.txt"
+          done
 
-          curl -fL \
-            https://gaoyifan.github.io/china-operator-ip/china6.txt \
-            -o china6.txt
-
-      # 3. 检查下载结果
-      - name: Check downloaded files
+      # 3. 清洗并校验(去 CRLF / 空行 / 重复行,校验 CIDR 格式)
+      - name: Clean and validate lists
         run: |
-          set -e
+          set -euo pipefail
 
-          test -s china.txt
-          test -s china6.txt
+          for f in china china6; do
+            tr -d '\r' < "${f}.txt" | sed '/^[[:space:]]*$/d' | sort -u > "${f}.clean"
+            mv "${f}.clean" "${f}.txt"
+          done
 
-          echo "IPv4 CIDR count: $(wc -l < china.txt)"
-          echo "IPv6 CIDR count: $(wc -l < china6.txt)"
+          # IPv4: x.x.x.x/n ; IPv6: 含冒号的 CIDR
+          if grep -qvE '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$' china.txt; then
+            echo "::error::china.txt 含有非法 IPv4 CIDR 行:"
+            grep -vE '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$' china.txt | head
+            exit 1
+          fi
+          if grep -qvE '^[0-9a-fA-F:]+/[0-9]{1,3}$' china6.txt; then
+            echo "::error::china6.txt 含有非法 IPv6 CIDR 行:"
+            grep -vE '^[0-9a-fA-F:]+/[0-9]{1,3}$' china6.txt | head
+            exit 1
+          fi
 
-          echo "IPv4 file size:"
-          ls -lh china.txt
+          V4=$(wc -l < china.txt)
+          V6=$(wc -l < china6.txt)
+          echo "IPv4 CIDR count: $V4"
+          echo "IPv6 CIDR count: $V6"
 
-          echo "IPv6 file size:"
-          ls -lh china6.txt
+          # 简单的数据完整性保护,避免上游异常(空/残缺)文件覆盖正常规则
+          [ "$V4" -ge 100 ] || { echo "::error::IPv4 条目过少($V4)"; exit 1; }
+          [ "$V6" -ge 10 ]  || { echo "::error::IPv6 条目过少($V6)"; exit 1; }
 
       # 4. 下载最新版 Mihomo
       - name: Download latest Mihomo
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -e
+          set -euo pipefail
 
-          RELEASE_JSON=$(curl -fsSL \
+          RELEASE_JSON=$(curl -fsSL --retry 3 --retry-all-errors \
             -H "Authorization: Bearer $GH_TOKEN" \
             https://api.github.com/repos/MetaCubeX/mihomo/releases/latest)
 
           VERSION=$(echo "$RELEASE_JSON" | jq -r '.tag_name')
           echo "Mihomo version: $VERSION"
 
+          # 精确匹配标准 amd64 版本(排除 compatible / go120 等变体)
           URL=$(echo "$RELEASE_JSON" | jq -r '
             .assets[]
-            | select(.name | test("^mihomo-linux-amd64.*\\.gz$"))
+            | select(.name | test("^mihomo-linux-amd64-v[0-9][0-9.]*\\.gz$"))
             | .browser_download_url
           ' | head -n 1)
 
+          test -n "$URL" || { echo "::error::未找到 mihomo linux-amd64 资源"; exit 1; }
           echo "Download URL: $URL"
 
-          test -n "$URL"
-
-          curl -fL "$URL" -o mihomo.gz
-
-          gunzip mihomo.gz
+          curl -fsSL --retry 3 --retry-all-errors "$URL" -o mihomo.gz
+          gunzip -f mihomo.gz
           chmod +x mihomo
+          ./mihomo -v
 
       # 5. 将 TXT 转换成 Mihomo MRS
       - name: Convert to MRS
         run: |
-          set -e
+          set -euo pipefail
 
           ./mihomo convert-ruleset ipcidr text china.txt china.mrs
           ./mihomo convert-ruleset ipcidr text china6.txt china6.mrs
@@ -87,7 +106,7 @@ jobs:
       # 6. 检查 MRS 是否生成成功
       - name: Check MRS files
         run: |
-          set -e
+          set -euo pipefail
 
           test -s china.mrs
           test -s china6.mrs
@@ -95,24 +114,42 @@ jobs:
           echo "Generated MRS files:"
           ls -lh china.mrs china6.mrs
 
-      # 7. 提交并推送更新（使用 --allow-empty 强制提交，不检查是否有变化）
+      # 7. 提交并推送(--allow-empty 保持仓库每天有提交,避免 60 天无活动后定时任务被停用)
       - name: Commit changes
         run: |
-          set -e
+          set -euo pipefail
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git add china.mrs china6.mrs
-          
           git commit --allow-empty -m "Update China IP rules"
-          git push
 
-      # 8. 清理临时文件
-      - name: Clean temporary files
-        if: always()
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      # 8. 发布 Release(版本号 = 当天日期,按北京时间,如 2026.12.04)
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          rm -f china.txt
-          rm -f china6.txt
-          rm -f mihomo
-          rm -f mihomo.gz
+          set -euo pipefail
+
+          TAG=$(TZ=Asia/Shanghai date +%Y.%m.%d)
+          SHA=$(git rev-parse HEAD)
+          NOTES="China IP rules updated on ${TAG}
+          - IPv4 CIDR: $(wc -l < china.txt)
+          - IPv6 CIDR: $(wc -l < china6.txt)
+          - Source: https://github.com/gaoyifan/china-operator-ip"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # 同一天重复运行:覆盖文件并更新说明
+            echo "Release $TAG exists, updating assets"
+            gh release upload "$TAG" china.mrs china6.mrs --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" china.mrs china6.mrs \
+              --title "$TAG" \
+              --notes "$NOTES" \
+              --target "$SHA"
+          fi
